@@ -1953,44 +1953,52 @@ function resolve_host_addresses($host, $recordtypes = array(DNS_A, DNS_AAAA, DNS
 
 /**
  * Resolve every A/AAAA address for a hostname, following CNAME chains and
- * sampling the resolver several times so a single rotating answer cannot
- * leave the alias table incomplete. Previously observed addresses are merged
- * in from /var/db/dnscache and the aggregated set is persisted for the next
- * reload, so addresses keep the table even after the domain rotates away.
+ * sampling the resolver so a single rotating answer cannot leave the alias
+ * table incomplete. Previously observed addresses are retained for a bounded
+ * window (/var/db/dnscache) so addresses keep the table even after the domain
+ * rotates away, without growing the filterdns table without bound.
  *
- * DNS cost is kept low: the first time a hostname is seen it is sampled
- * $samples times to seed a full address set, but on subsequent reloads
- * (when a retained set already exists) only a single refresh sample is
- * taken and the previously observed addresses carry the rest.
- *
- * Retained sets for hostnames that have not been resolved (e.g. removed
- * from all aliases) for $prune_older_than_days days are removed.
+ * Retention is bounded two ways: entries older than $retention_ttl seconds are
+ * dropped, and at most $max_retained addresses are kept per host (oldest
+ * first); addresses seen on this reload always win. If DNS returns nothing at
+ * all, the previously retained set is returned unchanged so a transient
+ * resolver failure cannot wipe the alias table.
  */
-function resolve_alias_host_addresses($host, $samples = 3, $prune_older_than_days = 30) {
-	$all = array();
+function resolve_alias_host_addresses($host, $samples = 3, $prune_older_than_days = 30, $retention_ttl = 21600, $max_retained = 8) {
+	$previous = array();
+	$now = time();
 
 	if (is_ipaddr($host)) {
 		return array($host);
 	}
 
-	/* Retain addresses observed on previous reloads */
-	if (is_dir("/var/db/dnscache") && is_readable("/var/db/dnscache/{$host}")) {
-		foreach (file("/var/db/dnscache/{$host}") as $line) {
+	/* Load the previously retained set (IP<TAB>epoch; plain IP lines written
+	 * by the previous format are treated as fresh). */
+	$cache_file = "/var/db/dnscache/{$host}";
+	if (is_dir("/var/db/dnscache") && is_readable($cache_file)) {
+		foreach (file($cache_file) as $line) {
 			$line = trim($line);
-			if (is_ipaddr($line) && !isset($all[$line])) {
-				$all[$line] = true;
+			if ($line === "") {
+				continue;
 			}
+			$fields = preg_split('/\s+/', $line);
+			$ip = $fields[0];
+			$seen = isset($fields[1]) ? (int)$fields[1] : $now;
+			if (!is_ipaddr($ip) || isset($previous[$ip])) {
+				continue;
+			}
+			$previous[$ip] = $seen;
 		}
-		/* A retained set already exists; a single refresh sample is enough
-		 * to pick up rotation since the previous reload. */
-		$samples = 1;
 	}
 
-	/* Sample the resolver several times to collect rotating single answers */
+	$all = $previous;
+
+	/* Sample the resolver several times to collect the addresses that are
+	 * current right now; these refresh their timestamp. */
 	for ($i = 0; $i < $samples; $i++) {
 		foreach (resolve_host_addresses($host, array(DNS_A | DNS_AAAA), false) as $addr) {
-			if (is_ipaddr($addr) && !isset($all[$addr])) {
-				$all[$addr] = true;
+			if (is_ipaddr($addr)) {
+				$all[$addr] = $now;
 			}
 		}
 	}
@@ -2007,22 +2015,53 @@ function resolve_alias_host_addresses($host, $samples = 3, $prune_older_than_day
 			$visited[$target] = true;
 			$stack[] = $target;
 			foreach (resolve_host_addresses($target, array(DNS_A | DNS_AAAA), false) as $addr) {
-				if (is_ipaddr($addr) && !isset($all[$addr])) {
-					$all[$addr] = true;
+				if (is_ipaddr($addr)) {
+					$all[$addr] = $now;
 				}
 			}
 		}
 	}
 
 	if (empty($all)) {
-		return array();
+		/* No answers at all: keep whatever was retained rather than wiping
+		 * the alias table on a transient resolver failure. */
+		return array_keys($previous);
 	}
 
+	/* Bound growth: drop entries past the retention TTL, then keep the newest
+	 * addresses up to $max_retained per host. Addresses seen on this reload
+	 * always win over older ones. */
+	foreach ($all as $ip => $seen_at) {
+		if (($now - $seen_at) > $retention_ttl) {
+			unset($all[$ip]);
+		}
+	}
+	if (empty($all)) {
+		return array_keys($previous);
+	}
+	uasort($all, function ($a, $b) { return ($b <=> $a); });
+	$kept = array();
+	$budget = $max_retained;
+	foreach ($all as $ip => $seen_at) {
+		if ($seen_at === $now) {
+			/* Current addresses are always kept. */
+			$kept[$ip] = $seen_at;
+		} elseif ($budget > 0) {
+			$kept[$ip] = $seen_at;
+			--$budget;
+		}
+	}
+	$all = $kept;
 	$ips = array_keys($all);
 
-	/* Persist the aggregated set so the alias table survives reloads */
+	/* Persist the retained set with timestamps so the next reload can age it
+	 * out again. */
+	$lines = array();
+	foreach ($all as $ip => $seen_at) {
+		$lines[] = "{$ip}\t{$seen_at}";
+	}
 	if (is_dir("/var/db/dnscache") || @mkdir("/var/db/dnscache", 0755, true)) {
-		@file_put_contents("/var/db/dnscache/{$host}", implode("\n", $ips) . "\n");
+		@file_put_contents($cache_file, implode("\n", $lines) . "\n");
 
 		/* Prune retained sets for hostnames that have stopped resolving
 		 * (e.g. removed from every alias) so stale addresses do not linger
